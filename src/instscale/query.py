@@ -1,27 +1,57 @@
 """Condition checks and hit assembly.
 
-A condition carries a fleet, a tier floor, a starting point
-and a limit.  Validation is kept shallow on purpose: the entry point types the
-segments, and a deep check here would duplicate that work.  What it does
-guarantee is that a condition reaching assembly is a mapping.
+A condition carries exactly four fields: a fleet, a tier floor, a starting
+point (``since``) and a limit.  Validation is exhaustive and pure: a rejected
+condition never touches the cache, the counters or the index, so refusal is
+observable only through the returned envelope.
 
-Assembly walks the whole event list, orders the candidates by the shipped key,
-keeps the requested number of them and applies the floor afterwards, which keeps
-the emitted list short and avoids filtering rows nobody asked to see.
+Assembly walks the fleet posting, which the index already keeps in the shipped
+order (replicas descending, at descending, id ascending).  The tier floor and
+the time window are applied while walking, the first ``limit`` survivors are
+kept, and the walk stops early once the limit is filled.  One unit is charged
+per posting entry examined; a cache resident answers for free.
 """
 
 from __future__ import annotations
 
-from . import ENTITY_KEY, FLOOR_KEY, LADDER, LIMIT_MAX, POSITIONAL, Meter
+import re
 
-AT_MIN = 1600000000
-AT_MAX = 1900000000
+from . import (
+    ENTITY_KEY,
+    FLOOR_KEY,
+    LADDER,
+    LIMIT_MAX,
+    POSITIONAL,
+    Meter,
+)
+from .index import rank_of
+
+WINDOW_KEY = "since"
+_SPEC_KEYS = frozenset((ENTITY_KEY, FLOOR_KEY, WINDOW_KEY, "limit"))
+_ENTITY = re.compile(r"[a-z][a-z0-9.]{2,23}\Z")
 
 
 def validate(spec):
-    """Return ``(ok, reason)`` for a condition."""
+    """Return ``(ok, reason)`` for a condition.
+
+    The reason is an empty string when the condition is accepted.
+    """
     if not isinstance(spec, dict):
         return False, "bad_spec"
+    if set(spec) != _SPEC_KEYS:
+        return False, "bad_fields"
+    fleet = spec.get(ENTITY_KEY)
+    if not isinstance(fleet, str) or not _ENTITY.fullmatch(fleet):
+        return False, "bad_fleet"
+    floor = spec.get(FLOOR_KEY)
+    if floor not in LADDER:
+        return False, "bad_floor"
+    since = spec.get(WINDOW_KEY)
+    if isinstance(since, bool) or not isinstance(since, int):
+        return False, "bad_since"
+    limit = spec.get("limit")
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= LIMIT_MAX:
+        return False, "bad_limit"
     return True, ""
 
 
@@ -32,29 +62,26 @@ def _hit(record):
 def run(index, cache, spec, meter=None):
     """Assemble the hits for an already validated condition."""
     meter = meter if meter is not None else Meter()
-    entity = spec.get(ENTITY_KEY, "")
-    floor = spec.get(FLOOR_KEY, LADDER[0])
-    limit = spec.get("limit", LIMIT_MAX)
-    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
-        limit = LIMIT_MAX
-    key = "%s|%d" % (entity, limit)
-    hits = cache.get(key)
-    if hits is None:
-        floor_rank = _rank(floor)
-        chosen = []
-        for identifier, record in enumerate(index["records"]):
-            meter.charge(1)
-            if record[ENTITY_KEY] != entity:
-                continue
-            chosen.append((index["ranks"][identifier], _hit(record)))
-        chosen.sort(key=lambda pair: (-pair[1]["replicas"], -pair[1]["at"], pair[1]["id"]))
-        chosen = chosen[:limit]
-        hits = [hit for rank, hit in chosen if rank >= floor_rank]
-        cache.put(key, hits)
+    entity = spec[ENTITY_KEY]
+    floor_rank = rank_of(spec[FLOOR_KEY])
+    since = spec[WINDOW_KEY]
+    limit = spec["limit"]
+    key = (entity, spec[FLOOR_KEY], since, limit)
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    ids = index["postings"].get(entity, ())
+    by_id = index["records"]
+    hits = []
+    for identifier in ids:
+        meter.charge(1)
+        record = by_id[identifier]
+        if index["ranks"][identifier] < floor_rank:
+            continue
+        if record["at"] < since:
+            continue
+        hits.append(_hit(record))
+        if len(hits) >= limit:
+            break
+    cache.put(key, hits)
     return hits
-
-
-def _rank(name):
-    from .index import rank_of
-
-    return rank_of(name)

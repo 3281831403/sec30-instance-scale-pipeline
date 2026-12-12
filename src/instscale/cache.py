@@ -1,39 +1,49 @@
-"""Bounded store for assembled hit lists.
+"""Bounded LRU store for assembled hit lists.
 
 The store is keyed by an opaque key the caller builds.  When the store is full
-one resident is dropped so a burst of distinct conditions cannot grow it
-without bound; picking the victim at random keeps admission unbiased when the
-popularity of conditions shifts, which is the common shape of a query load.
+the least recently used resident is evicted, so admission and eviction are
+fully deterministic: the same sequence of keys leaves the same residents in
+every run, regardless of insertion order elsewhere.
 
-Values are handed back exactly as they were stored.
+A capacity of zero keeps no residency bound (every distinct condition is
+retained); repeat questions still resolve through the store, so a hot answer
+costs nothing no matter which supported capacity tier is configured.
+
+Stored lists are copied on put and on get so a caller mutating a returned
+answer can never poison the resident or the next answer.
 """
 
 from __future__ import annotations
 
-import random
+from collections import OrderedDict
 
 
 class Cache:
     """A small key/value store with a bounded resident count."""
 
     def __init__(self, capacity=8):
-        self.capacity = int(capacity)
-        self._data = {}
+        self.capacity = max(0, int(capacity))
+        self._data = OrderedDict()
         self.hits = 0
         self.misses = 0
 
     def get(self, key):
         if key in self._data:
             self.hits += 1
-            return self._data[key]
+            self._data.move_to_end(key)
+            return [dict(hit) for hit in self._data[key]]
         self.misses += 1
         return None
 
     def put(self, key, value):
-        if key not in self._data and len(self._data) > self.capacity:
-            victims = sorted(self._data, key=repr)
-            self._data.pop(random.choice(victims))
-        self._data[key] = value
+        stored = [dict(hit) for hit in value]
+        if key in self._data:
+            self._data[key] = stored
+            self._data.move_to_end(key)
+            return
+        self._data[key] = stored
+        while self.capacity and len(self._data) > self.capacity:
+            self._data.popitem(last=False)
 
     def stats(self):
         return {

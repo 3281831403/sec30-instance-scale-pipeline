@@ -4,9 +4,11 @@
 against; ``search`` answers one condition; ``summarize`` and ``text`` expose the
 run summary.
 
-The intake is fed one line at a time so a very large batch never has to be
-materialised twice, which keeps peak memory flat when the collector replays a
-busy hour.
+Two separate meters are kept on purpose: the build meter handed in by the
+caller accounts for intake and indexing, while the state's own meter accounts
+only for query work, so neither budget can borrow from the other.  A rejected
+condition returns before touching any mutable state, so refusals never move
+the counters, the cache, the summary or an export.
 """
 
 from __future__ import annotations
@@ -23,9 +25,9 @@ DEFAULT_CAPACITY = 8
 
 def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
     """Build the state for a batch of raw lines."""
-    meter = meter if meter is not None else Meter()
-    records, reasons = ingest_mod.parse_lines(lines, meter=meter)
-    index_obj = index_mod.build(records, meter=meter)
+    build_meter = meter if meter is not None else Meter()
+    records, reasons = ingest_mod.parse_lines(lines, meter=build_meter)
+    index_obj = index_mod.build(records, meter=build_meter)
     return {
         "capacity": capacity,
         "records": records,
@@ -33,9 +35,9 @@ def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
         "cache": cache_mod.Cache(capacity),
         "meter": Meter(),
         "stats": {
-            "accepted": len(lines),
-            "rejected": 0,
-            "reject_reasons": reasons,
+            "accepted": len(records),
+            "rejected": sum(reasons.values()),
+            "reject_reasons": dict(sorted(reasons.items())),
             "requests": 0,
             "hits": 0,
         },
@@ -43,12 +45,20 @@ def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
 
 
 def search(state, spec):
-    """Answer one condition; ``{"ok": bool, "hits": [...]}``."""
-    if not isinstance(spec, dict):
-        return {"ok": True, "hits": []}
+    """Answer one condition; ``{"ok": bool, "hits": [...]}``.
+
+    An invalid condition comes back as ``{"ok": False, "reason": ...}`` with
+    no state changed.
+    """
+    ok, reason = query_mod.validate(spec)
+    if not ok:
+        return {"ok": False, "reason": reason}
     hits = query_mod.run(
         state["index"], state["cache"], spec, meter=state["meter"]
     )
+    stats = state["stats"]
+    stats["requests"] += 1
+    stats["hits"] += len(hits)
     return {"ok": True, "hits": hits}
 
 
